@@ -18,8 +18,7 @@
 //   ENACTION_PORTAL_INTEGRATION_ENABLED  (new, "true" in production; "false" = temporary rollback)
 
 import OpenAI from "openai";
-
-const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+import { clientPolicy, qualifyLead } from "../../lib/agent-policy.mjs";
 
 const MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
 
@@ -69,6 +68,7 @@ async function portalPost(path, payload) {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-enaction-key": PORTAL_KEY },
       body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(15000),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -100,6 +100,7 @@ async function sendLeadToWebhook(lead, leadId) {
         lead_key: lead.email || lead.phone || "",
         timestamp: new Date().toISOString(),
       }),
+      signal: AbortSignal.timeout(15000),
     });
     delivered = res.ok;
     if (!res.ok) console.error(`[enaction] pipedream webhook failed [${res.status}]`);
@@ -275,7 +276,7 @@ export default async function handler(req, res) {
       preview: bodyPreview,
       // Opt-in streaming. Without it the response contract is unchanged.
       stream: bodyStream,
-    } = req.body;
+    } = req.body || {};
     const isPreview = bodyPreview === true;
     const wantsStream = bodyStream === true;
 
@@ -283,17 +284,29 @@ export default async function handler(req, res) {
       console.error("[enaction] configuration error: OPENAI_API_KEY is missing");
       return res.status(200).json({ reply: UNAVAILABLE_MESSAGE });
     }
-    if (!messages || !Array.isArray(messages)) {
+    const client = new OpenAI({ apiKey: process.env.OPENAI_API_KEY, timeout: 45000, maxRetries: 1 });
+    if (!Array.isArray(messages) || messages.length === 0 || messages.length > 60 || messages.some((m) => !m || !["user", "assistant"].includes(m.role) || typeof m.content !== "string" || m.content.length > 4000)) {
       return res.status(400).json({ reply: "Sorry, I had trouble responding." });
     }
 
+    if ((bodyBotId != null && typeof bodyBotId !== "string") ||
+        (bodyConversationId != null && typeof bodyConversationId !== "string")) {
+      return res.status(400).json({ reply: "Invalid conversation." });
+    }
     const botId = (bodyBotId || DEFAULT_BOT_ID || "").trim();
     const conversationId = (bodyConversationId || "").trim();
+    if (!botId || botId.length > 128 || conversationId.length > 128 ||
+        (!isPreview && PORTAL_ENABLED && (!conversationId || conversationId.startsWith("preview-")))) {
+      return res.status(400).json({ reply: "Invalid conversation." });
+    }
 
     // ---- 1. service gate, before any OpenAI call -------------------------
     // The same gate also returns this business's configured agent name, so one
     // shared engine serves every client without per-client files.
     let agentName = DEFAULT_AGENT_NAME;
+    let agentInstructions = "";
+    let agentConfig = {};
+    const isEna = Boolean(DEFAULT_BOT_ID && botId === DEFAULT_BOT_ID);
     if (PORTAL_ENABLED) {
       const gateStart = Date.now();
       const gate = await portalPost("/api/public/agent/session", { bot_id: botId });
@@ -311,13 +324,25 @@ export default async function handler(req, res) {
       }
       const configured = typeof gate.data.agent_name === "string" ? gate.data.agent_name.trim() : "";
       if (configured) agentName = configured;
+      agentInstructions = typeof gate.data.instructions === "string" ? gate.data.instructions : "";
+      agentConfig = gate.data.config && typeof gate.data.config === "object" && !Array.isArray(gate.data.config) ? gate.data.config : {};
+      // A missing client configuration must never fall back to Ena's sales prompt.
+      if (!isEna && !agentInstructions) {
+        if (wantsStream) { res.writeHead(200, STREAM_HEADERS); res.write(UNAVAILABLE_MESSAGE); return res.end(); }
+        return res.status(200).json({ reply: UNAVAILABLE_MESSAGE });
+      }
     }
+    if (!PORTAL_ENABLED && !isEna) return res.status(200).json({ reply: UNAVAILABLE_MESSAGE });
 
     // ---- 2. lead extraction — off the visitor's waiting path --------------
     // Started here but NOT awaited: it runs alongside the reply instead of in
     // front of it. Same model, same instructions, same qualification rules.
     const extractionStart = Date.now();
-    const skipExtraction = !couldQualify(messages);
+    const policy = clientPolicy(agentConfig);
+    const captureEnabled = isEna || policy.enabled;
+    const requiredFields = isEna ? ["name", "company"] : policy.required;
+    const extractionInstructions = isEna ? LEAD_EXTRACTION_INSTRUCTIONS : `Extract the visitor's name, email, phone and company from the conversation. Return only JSON with name, email, phone, company, sms_consent. Use empty strings for unknown values. sms_consent is yes only when the visitor explicitly agrees to texts. Never guess.`;
+    const skipExtraction = !captureEnabled || !couldQualify(messages);
     timing.lead_extract_skipped = skipExtraction;
     const leadPromise = skipExtraction
       ? Promise.resolve(null)
@@ -325,13 +350,13 @@ export default async function handler(req, res) {
           .create({
             model: MODEL,
             input: [
-              { role: "system", content: LEAD_EXTRACTION_INSTRUCTIONS },
+              { role: "system", content: extractionInstructions },
               { role: "user", content: JSON.stringify(messages) },
             ],
           })
           .then((out) => {
             timing.lead_extract_ms = Date.now() - extractionStart;
-            return extractJson(out.output_text || "");
+            return qualifyLead(extractJson(out.output_text || ""), requiredFields);
           })
           .catch((error) => {
             console.error("[enaction] lead extraction failed:", error.message);
@@ -341,7 +366,7 @@ export default async function handler(req, res) {
 
     // ---- 3. reply ---------------------------------------------------------
     const replyInput = [
-      { role: "system", content: replyInstructions(agentName) },
+      { role: "system", content: isEna ? replyInstructions(agentName) : agentInstructions },
       ...messages.map((msg) => ({ role: msg.role, content: msg.content })),
     ];
 
@@ -371,7 +396,8 @@ export default async function handler(req, res) {
       // The visitor now has the complete answer. Everything below still runs
       // inside this request — awaited, never fire-and-forget — so no lead and
       // no conversation can be lost, and Sheets stays deduplicated.
-      res.end();
+      // Keep the invocation alive until persistence and webhook work finishes.
+      // Text deltas have already reached the visitor; end the response below.
     } else {
       const response = await client.responses.create({ model: MODEL, input: replyInput });
       reply = (response.output_text || "Sorry, I had trouble responding.")
@@ -384,8 +410,9 @@ export default async function handler(req, res) {
     // A preview skips this step entirely: no conversation row, no lead row, no
     // Pipedream claim and no Google Sheets row can be created by a test chat.
     if (isPreview) {
+      await leadPromise;
       console.log(JSON.stringify({ evt: "chat", preview: true, ...timing, total_ms: ms() }));
-      return streaming ? undefined : res.status(200).json({ reply });
+      return streaming ? res.end() : res.status(200).json({ reply });
     }
 
     const leadData = await leadPromise;
@@ -401,7 +428,7 @@ export default async function handler(req, res) {
       timing.ingest_ms = Date.now() - ingestStart;
 
       const grant = ingest.ok && ingest.data ? ingest.data.pipedream : null;
-      if (grant && grant.send) {
+      if (isEna && leadData?.should_save && grant && grant.send) {
         const hookStart = Date.now();
         await sendLeadToWebhook(leadData, grant.lead_id);
         timing.webhook_ms = Date.now() - hookStart;
@@ -412,7 +439,7 @@ export default async function handler(req, res) {
     }
 
     console.log(JSON.stringify({ evt: "chat", streamed: streaming, ...timing, total_ms: ms() }));
-    return streaming ? undefined : res.status(200).json({ reply });
+    return streaming ? res.end() : res.status(200).json({ reply });
   } catch (error) {
     console.error("EnAction agent error:", error.message);
     if (streaming) {
