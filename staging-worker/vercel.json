@@ -1,0 +1,3 @@
+{
+  "functions": { "api/builder-worker.js": { "maxDuration": 55 } }
+}
