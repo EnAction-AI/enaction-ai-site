@@ -1,3 +1,4 @@
 {
-  "functions": { "api/builder-worker.js": { "maxDuration": 55 } }
+  "functions": { "api/builder-worker.js": { "maxDuration": 55 }, "api/chat.js": { "maxDuration": 55 } },
+  "rewrites": [{ "source": "/embed", "destination": "/api/embed" }]
 }
