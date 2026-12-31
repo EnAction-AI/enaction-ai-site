@@ -18,6 +18,7 @@ test.after(() => server.close());
 
 let calls = [];
 let sessions = {};
+let modelReply = "A reply";
 const realFetch = globalThis.fetch;
 globalThis.fetch = async (input, init = {}) => {
   const url = String(input instanceof Request ? input.url : input);
@@ -30,7 +31,7 @@ globalThis.fetch = async (input, init = {}) => {
   if (url.includes("api.openai.com")) {
     const extraction = body.input[0].content.includes("Extract the visitor") || body.input[0].content.includes("You extract lead information");
     if (body.stream) return new Response('data: {"type":"response.output_text.delta","delta":"Streamed reply"}\n\ndata: [DONE]\n\n', { headers: { "Content-Type": "text/event-stream" } });
-    const content = extraction ? JSON.stringify({ name: "Pat", email: "pat@example.test", phone: "", company: "Example", sms_consent: "no" }) : "A reply";
+    const content = extraction ? JSON.stringify({ name: "Pat", email: "pat@example.test", phone: "", company: "Example", sms_consent: "no" }) : modelReply;
     return Response.json({ id: "resp_test", object: "response", status: "completed", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: content, annotations: [] }] }] });
   }
   throw new Error(`Unexpected URL: ${url}`);
@@ -57,6 +58,26 @@ test("client sessions use their own prompt and never the shared webhook", async 
     assert.equal(calls.some((c) => c.url === process.env.LEAD_WEBHOOK_URL), false);
     assert.equal(calls.find((c) => c.url.endsWith("/ingest")).body.bot_id, id);
   }
+});
+
+test('pricing referral blocks model calls for price questions, including streamed replies', async () => {
+  calls=[]; sessions.referral={allowed:true,agent_name:'Ava',instructions:'test',config:{pricing_policy:'refer'}};
+  for (const stream of [false,true]) {
+    const res=response();
+    await handler({method:'POST',body:{bot_id:'referral',conversation_id:'preview-referral',preview:true,stream,messages:[{role:'user',content:'How much does it cost?'}]}},res);
+    assert.match(stream?res.text:res.data.reply,/contact the business directly/i);
+  }
+  assert.equal(calls.some(c=>c.url.includes('api.openai.com')),false);
+});
+
+test('pricing referral screens model output before streaming it to a visitor', async () => {
+  calls=[]; modelReply='Our service costs $500';
+  try {
+    const res=response();
+    await handler({method:'POST',body:{bot_id:'referral',conversation_id:'preview-referral',preview:true,stream:true,messages:[{role:'user',content:'Tell me about your service'}]}},res);
+    assert.match(res.text,/contact the business directly/i); assert.doesNotMatch(res.text,/500/);
+    assert.equal(calls.some(c=>c.url.includes('api.openai.com')&&c.body.stream===true),false);
+  } finally { modelReply='A reply'; }
 });
 
 test("Ena keeps sales instructions and existing webhook path", async () => {

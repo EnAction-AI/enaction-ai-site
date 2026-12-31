@@ -55,11 +55,42 @@ test("worker sends only permitted job commands to the configured HTTPS portal", 
 test("worker completes only the claimed job with extracted items and its lease", async () => {
   const calls = [];
   const result = await processJob({ id: "job-a", lease_token: "lease-a", website: "example.com" }, {
-    crawlWebsite: async (url) => { assert.equal(url, "https://example.com"); return [{ url, text: "untrusted page" }]; },
+    crawlWebsite: async (url) => { assert.equal(url, "https://example.com/"); return [{ url, text: "untrusted page" }]; },
     extract: async (page) => [{ kind: "fact", answer: page.text }],
     rpc: async (name, body) => { calls.push({ name, body }); return true; },
   });
   assert.equal(result, true);
   assert.deepEqual(calls, [{ name: "ena_builder_finish", body: { p_id: "job-a", p_token: "lease-a", p_items: [{ kind: "fact", answer: "untrusted page" }], p_error: null } }]);
   await assert.rejects(processJob({ website: "example.com" }, { crawlWebsite: async () => [], extract: async () => [], rpc: async () => { throw new Error("must not write"); } }));
+});
+
+test("multiple websites share a bounded page budget and retain one job lease", async () => {
+  const seen = [];
+  let result;
+  await processJob({ id: "j", lease_token: "t", websites: ["example.com", "https://other.example"] }, {
+    crawlWebsite: async (url, options) => { seen.push({ url, limit: options.maxPages }); return [{ url, text: "fact" }]; },
+    extract: async (page) => [{ kind: "fact", answer: page.url }],
+    rpc: async (_, body) => { result = body; return true; },
+  });
+  assert.deepEqual(seen.map((entry) => entry.limit), [3, 3]);
+  assert.equal(result.p_id, "j");
+  assert.equal(result.p_token, "t");
+  assert.equal(result.p_items.length, 2);
+});
+
+test("unsafe or duplicate websites are rejected before any crawl", async () => {
+  let calls = 0;
+  const dependencies = { crawlWebsite: async () => { calls++; return []; }, extract: async () => [], rpc: async () => true };
+  for (const websites of [["example.com", "http://127.0.0.1"], ["example.com", "https://example.com/"], ["a.test", "b.test", "c.test", "d.test"]])
+    await assert.rejects(processJob({ websites }, dependencies));
+  assert.equal(calls, 0);
+});
+
+test('a missing site fails the entire scan instead of silently approving partial learning', async () => {
+  let writes = 0;
+  await assert.rejects(processJob({websites:['one.example','two.example']}, {
+    crawlWebsite: async (url) => url.includes('one.example') ? [{url,text:'fact'}] : [],
+    extract: async () => [], rpc: async () => { writes++; return true; },
+  }), /site_scan_incomplete/);
+  assert.equal(writes, 0);
 });

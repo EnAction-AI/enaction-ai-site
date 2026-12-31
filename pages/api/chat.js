@@ -18,7 +18,7 @@
 //   ENACTION_PORTAL_INTEGRATION_ENABLED  (new, "true" in production; "false" = temporary rollback)
 
 import OpenAI from "openai";
-import { clientPolicy, qualifyLead } from "../../lib/agent-policy.mjs";
+import { clientPolicy, qualifyLead, mentionsPricing, safePricingReply, PRICING_REFERRAL } from "../../lib/agent-policy.mjs";
 
 const MODEL = process.env.OPENAI_MODEL || "gpt-4.1-mini";
 
@@ -373,7 +373,10 @@ export default async function handler(req, res) {
     const replyStart = Date.now();
     let reply = "";
 
-    if (wantsStream) {
+    const referPricing = !isEna && agentConfig.pricing_policy === "refer";
+    if (referPricing && mentionsPricing(messages[messages.length - 1].content)) {
+      reply = PRICING_REFERRAL;
+    } else if (wantsStream && !referPricing) {
       streaming = true;
       res.writeHead(200, STREAM_HEADERS);
       const events = await client.responses.create({
@@ -403,7 +406,9 @@ export default async function handler(req, res) {
       reply = (response.output_text || "Sorry, I had trouble responding.")
         .replace("LEAD_ALREADY_SAVED", "")
         .trim();
+      if (referPricing) reply = safePricingReply(reply);
     }
+    if (wantsStream && referPricing) { streaming = true; res.writeHead(200, STREAM_HEADERS); res.write(reply); }
     timing.reply_ms = Date.now() - replyStart;
 
     // ---- 4. save to the portal, then Pipedream if (and only if) granted ---

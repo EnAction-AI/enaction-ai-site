@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { crawlWebsite } from "../../lib/builder-crawler.mjs";
+import { crawlWebsite, validateUrl } from "../../lib/builder-crawler.mjs";
 
 export const config = { maxDuration: 55 };
 const schema = {
@@ -59,8 +59,19 @@ async function extract(page) {
 }
 
 export async function processJob(job, dependencies = { crawlWebsite, extract, rpc }) {
-  const website = /^https?:\/\//i.test(job.website) ? job.website : `https://${job.website}`;
-  const pages = await dependencies.crawlWebsite(website);
+  const websites = job.websites ?? [job.website];
+  if (!Array.isArray(websites) || websites.length < 1 || websites.length > 3 || websites.some((site) => typeof site !== "string"))
+    throw new Error("invalid_websites");
+  // Validate every destination before making any request. The crawler also
+  // resolves and pins public DNS on every request and enforces same-origin links.
+  const urls = websites.map((site) => validateUrl(/^https?:\/\//i.test(site) ? site : `https://${site}`).href);
+  if (new Set(urls).size !== urls.length) throw new Error("duplicate_websites");
+  // Preserve the existing global six-page and 72-fact budget for each job.
+  const perSite = Math.floor(6 / urls.length);
+  const scanned = await Promise.all(urls.map((url) => dependencies.crawlWebsite(url, { maxPages: perSite })));
+  if (scanned.some((pages) => !Array.isArray(pages) || !pages.length || pages.length > perSite)) throw new Error("site_scan_incomplete");
+  const pages = scanned.flat();
+  if (pages.length > 6) throw new Error("page_limit_exceeded");
   if (!pages.length) throw new Error("no_readable_content");
   const items = (await Promise.all(pages.map(dependencies.extract))).flat();
   if (!items.length) throw new Error("no_knowledge_extracted");
